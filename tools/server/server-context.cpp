@@ -2070,10 +2070,18 @@ private:
                 return false;
             }
 
-            // post_sampling_probs reads candidate probabilities, which greedy sampling does not compute without n_probs
-            if (task.params.return_token_logprobs && task.params.post_sampling_probs && task.params.sampling.n_probs == 0) {
-                send_error(task, "post_sampling_probs requires top_logprobs > 0", ERROR_TYPE_INVALID_REQUEST);
-                return false;
+            // post_sampling_probs reads candidate probabilities that greedy sampling does not compute,
+            // and speculative drafts are not measured, so these combinations are rejected up front
+            if (task.collects_token_probs() && task.params.post_sampling_probs) {
+                if (task.params.sampling.n_probs == 0) {
+                    send_error(task, "post_sampling_probs requires top_logprobs > 0", ERROR_TYPE_INVALID_REQUEST);
+                    return false;
+                }
+                if (slot.can_speculate()) {
+                    send_error(task, "post_sampling_probs is not supported with speculative decoding",
+                               ERROR_TYPE_INVALID_REQUEST);
+                    return false;
+                }
             }
 
             const bool need_pre_sample_logits = task.collects_token_probs() && !task.params.post_sampling_probs;
@@ -2281,7 +2289,7 @@ private:
         return slot.has_next_token; // continue
     }
 
-    void populate_token_probs(const server_slot & slot, completion_token_output & result, bool post_sampling, bool special, int idx) const {
+    bool populate_token_probs(const server_slot & slot, completion_token_output & result, bool post_sampling, bool special, int idx) const {
         const size_t n_probs_request = slot.task->params.sampling.n_probs;
 
         if (post_sampling) {
@@ -2317,13 +2325,19 @@ private:
             const size_t max_probs = cur.size();
             const size_t n_probs = std::min(max_probs, n_probs_request);
 
-            // set probability for sampled token
+            // the sampled token is one of the candidates; a miss means the logits and the sample disagree
+            result.prob = 0.0f;
+            bool found = false;
             for (size_t i = 0; i < max_probs; i++) {
-                // set probability for sampled token
                 if (cur[i].id == result.tok) {
                     result.prob = cur[i].p;
+                    found = true;
                     break;
                 }
+            }
+            if (!found) {
+                SLT_ERR(slot, "sampled token %d not among %zu candidates\n", (int) result.tok, max_probs);
+                return false;
             }
 
             // set probability for top n_probs tokens
@@ -2336,6 +2350,7 @@ private:
                 });
             }
         }
+        return true;
     }
 
     void send_error(const server_task & task, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER) {
@@ -2395,9 +2410,8 @@ private:
 
         // populate res.probs_output
         if (slot.task->collects_token_probs() && !is_progress && !is_begin && tkn.tok != LLAMA_TOKEN_NULL) {
-            res->prob_output = tkn; // copy the token probs
-            // with alternatives requested, a token that was not measured (empty list) is left out, as before
-            res->has_prob_output = slot.task->params.sampling.n_probs == 0 || !tkn.probs.empty();
+            res->prob_output     = tkn;
+            res->has_prob_output = true;
         }
 
         // populate timings if this is final response or timings_per_token is enabled
@@ -4910,7 +4924,12 @@ private:
             result.prob         = 1.0f; // TODO: set it here instead of doing inside populate_token_probs
 
             if (slot.task->collects_token_probs()) {
-                populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
+                const bool post_sampling = slot.task->params.post_sampling_probs;
+                if (!populate_token_probs(slot, result, post_sampling, params_base.special, tok_idx)) {
+                    send_error(slot, "sampled token is not among the logit candidates", ERROR_TYPE_SERVER);
+                    slot.release();
+                    return;
+                }
             }
 
             if (!process_token(result, slot)) {
@@ -5053,7 +5072,11 @@ private:
 
                 // post_sampling_probs is not supported with speculative decoding
                 if (slot.task->collects_token_probs() && !slot.task->params.post_sampling_probs) {
-                    populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
+                    if (!populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i])) {
+                        send_error(slot, "sampled token is not among the logit candidates", ERROR_TYPE_SERVER);
+                        slot.release();
+                        return;
+                    }
                 }
 
                 slot.stats.n_gen += 1;
